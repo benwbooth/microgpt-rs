@@ -1,0 +1,835 @@
+## Pure-BenLang Per-Feature Verification Test List for `microgpt-ben`
+## Zero Python! Compiles natively via `ben lang emit-cpp` + `g++ -std=c++23`.
+import fs
+import process
+import string
+
+struct FeatureTest
+  suite: String
+  name: String
+  description: String
+
+struct FeatureResult
+  status: String
+  message: String
+
+struct CmdRes
+  code: i64
+  out: String
+
+struct SuiteCtx
+  passed: i64
+  failed: i64
+  skipped: i64
+  compile_pass: i64
+  compile_fail: i64
+  cli_pass: i64
+  cli_fail: i64
+  core_pass: i64
+  core_fail: i64
+  def_run_ok: bool
+  def_run_out: String
+  loc_run_ok: bool
+  loc_run_out: String
+
+def PROJ_DIR -> String = "/home/ben/src/microgpt-ben"
+def BEN_BIN -> String = "/home/ben/.local/bin/ben"
+def APP_BIN -> String = "/home/ben/src/microgpt-ben/out/microgpt_ben"
+def PDB_BIN -> String = "/home/ben/src/benos/out/progress_db"
+def TMP_LOG -> String = "/tmp/microgpt_ben_feat_cmd.log"
+
+def shell_quote s:String -> String
+  rep = s.replace "'" "'\"'\"'"
+  "'$rep'"
+
+def run_capture cmd:String -> CmdRes
+  log_p = TMP_LOG
+  _ = fs.remove_file log_p
+  sh = "($cmd) > '$log_p' 2>&1"
+  r = process.run_sh sh
+  mut code: i64 = 0
+  if r.is_err
+    e = r.error
+    code = e.exit_code
+    if code == 0
+      code = 1
+  out = (fs.read_text log_p) ?? ""
+  _ = fs.remove_file log_p
+  CmdRes { code: code, out: out }
+
+def has_compiler_error s:String -> bool
+  (s.contains "error[") or (s.contains ": error:") or (s.contains ": fatal error:")
+
+def first_line s:String -> String
+  lines = s.trim.split "\n"
+  for ln in lines
+    t = ln.trim
+    if not t.is_empty
+      if t.length > 150
+        return t[0:150]
+      return t
+  ""
+
+def first_error_line s:String -> String
+  lines = s.split "\n"
+  for ln in lines
+    t = ln.trim
+    if (t.contains "error[") or (t.contains ": error:") or (t.contains "error:")
+      if t.length > 160
+        return t[0:160]
+      return t
+  first_line s
+
+def sanitize_msg s:String -> String
+  mut r = s.replace "\n" " | "
+  r = r.replace "\r" ""
+  r = r.replace "\"" "'"
+  if r.length > 180
+    r = r[0:180]
+  r
+
+## --- Pure-BenLang IEEE-754 Math Helpers (workaround for un-namespaced math_* codegen) ---
+
+def b_fabs x:f64 -> f64
+  if x < 0.0
+    return -x
+  x
+
+def b_sqrt x:f64 -> f64
+  if x <= 0.0
+    return 0.0
+  mut m = x
+  mut scale = 1.0
+  while m >= 4.0
+    m = m * 0.25
+    scale = scale * 2.0
+  while m < 0.25
+    m = m * 4.0
+    scale = scale * 0.5
+  mut g = 1.0
+  mut i: i64 = 0
+  while i < 10
+    g = 0.5 * (g + m / g)
+    i += 1
+  g * scale
+
+def b_exp x:f64 -> f64
+  mut k: i64 = 0
+  mut t = x
+  while (b_fabs t) > 0.125 and k < 30
+    t = t * 0.5
+    k += 1
+  mut sum = 1.0
+  mut term = 1.0
+  mut n: i64 = 1
+  while n <= 12
+    term = term * t / (n as f64)
+    sum = sum + term
+    n += 1
+  mut i: i64 = 0
+  while i < k
+    sum = sum * sum
+    i += 1
+  sum
+
+def b_ln x:f64 -> f64
+  if x <= 0.0
+    return -1000000.0
+  mut m = x
+  mut k: i64 = 0
+  ln2 = 0.6931471805599453
+  while m > 1.5
+    m = m * 0.5
+    k += 1
+  while m < 0.5
+    m = m * 2.0
+    k -= 1
+  u = (m - 1.0) / (m + 1.0)
+  u2 = u * u
+  mut term = u
+  mut sum = 0.0
+  mut n: i64 = 1
+  while n <= 23
+    sum = sum + term / (n as f64)
+    term = term * u2
+    n += 2
+  2.0 * sum + (k as f64) * ln2
+
+def b_pow a:f64 b:f64 -> f64
+  if a <= 0.0
+    return 0.0
+  b_exp (b * (b_ln a))
+
+def b_cos x:f64 -> f64
+  two_pi = 6.283185307179586
+  mut t = x
+  while t > 3.141592653589793
+    t = t - two_pi
+  while t < -3.141592653589793
+    t = t + two_pi
+  t2 = t * t
+  mut sum = 1.0
+  mut term = 1.0
+  mut k: i64 = 1
+  while k <= 8
+    d1 = (2 * k - 1) as f64
+    d2 = (2 * k) as f64
+    term = -term * t2 / (d1 * d2)
+    sum = sum + term
+    k += 1
+  sum
+
+def parse_f64_simple s:String -> f64
+  t = s.trim
+  if t.is_empty
+    return 0.0
+  mut i: i64 = 0
+  mut neg = false
+  if (str_byte_at t 0) == 45
+    neg = true
+    i = 1
+  mut int_part = 0.0
+  mut frac_part = 0.0
+  mut frac_div = 1.0
+  mut seen_dot = false
+  n = t.length
+  while i < n
+    b = str_byte_at t i
+    if b == 46
+      seen_dot = true
+    elif b >= 48 and b <= 57
+      d = (b - 48) as f64
+      if seen_dot
+        frac_div = frac_div * 10.0
+        frac_part = frac_part + d / frac_div
+      else
+        int_part = int_part * 10.0 + d
+    else
+      break
+    i += 1
+  mut v = int_part + frac_part
+  if neg
+    v = -v
+  v
+
+def extract_step_loss out:String step_num:i64 -> f64
+  prefix = "step $step_num / "
+  lines = out.split "\n"
+  for ln in lines
+    t = ln.trim
+    if t.contains prefix
+      parts = t.split "loss "
+      if parts.length >= 2
+        return parse_f64_simple parts[1]
+  -1.0
+
+## --- MicroGPT Domain Mirrors (PRNG, Flat-Arena Autograd, NN Layers) ---
+
+struct Rng
+  state: i64
+
+def rng_next inout r:Rng -> i64
+  next = (r.state * 48271) % 2147483647
+  if next <= 0
+    r.state = next + 2147483647
+  else
+    r.state = next
+  r.state
+
+def rng_f64 inout r:Rng -> f64
+  v = rng_next r
+  (v as f64) / 2147483647.0
+
+def rng_normal inout r:Rng mean:f64 std_dev:f64 -> f64
+  u1 = rng_f64 r
+  u2 = rng_f64 r
+  mag = b_sqrt (-2.0 * (b_ln u1))
+  z0 = mag * (b_cos (6.283185307179586 * u2))
+  mean + std_dev * z0
+
+struct Graph
+  data: Array[f64]
+  grad: Array[f64]
+  num_children: Array[i64]
+  c0: Array[i64]
+  c1: Array[i64]
+  lg0: Array[f64]
+  lg1: Array[f64]
+
+def graph_new -> Graph
+  Graph { data: [], grad: [], num_children: [], c0: [], c1: [], lg0: [], lg1: [] }
+
+def g_val inout g:Graph v:f64 -> i64
+  idx = g.data.length
+  g.data.push v
+  g.grad.push 0.0
+  g.num_children.push 0
+  g.c0.push 0
+  g.c1.push 0
+  g.lg0.push 0.0
+  g.lg1.push 0.0
+  idx
+
+def g_unary inout g:Graph a:i64 v:f64 ga:f64 -> i64
+  idx = g.data.length
+  g.data.push v
+  g.grad.push 0.0
+  g.num_children.push 1
+  g.c0.push a
+  g.c1.push 0
+  g.lg0.push ga
+  g.lg1.push 0.0
+  idx
+
+def g_binary inout g:Graph a:i64 b:i64 v:f64 ga:f64 gb:f64 -> i64
+  idx = g.data.length
+  g.data.push v
+  g.grad.push 0.0
+  g.num_children.push 2
+  g.c0.push a
+  g.c1.push b
+  g.lg0.push ga
+  g.lg1.push gb
+  idx
+
+def g_add inout g:Graph a:i64 b:i64 -> i64
+  g_binary g a b (g.data[a] + g.data[b]) 1.0 1.0
+
+def g_sub inout g:Graph a:i64 b:i64 -> i64
+  g_binary g a b (g.data[a] - g.data[b]) 1.0 -1.0
+
+def g_mul inout g:Graph a:i64 b:i64 -> i64
+  ad = g.data[a]
+  bd = g.data[b]
+  g_binary g a b (ad * bd) bd ad
+
+def g_div inout g:Graph a:i64 b:i64 -> i64
+  ad = g.data[a]
+  bd = g.data[b]
+  g_binary g a b (ad / bd) (1.0 / bd) (-ad / (bd * bd))
+
+def g_scale inout g:Graph a:i64 s:f64 -> i64
+  g_unary g a (g.data[a] * s) s
+
+def g_powf inout g:Graph a:i64 e:f64 -> i64
+  d = g.data[a]
+  g_unary g a (b_pow d e) (e * (b_pow d (e - 1.0)))
+
+def g_log inout g:Graph a:i64 -> i64
+  d = g.data[a]
+  g_unary g a (b_ln d) (1.0 / d)
+
+def g_exp inout g:Graph a:i64 -> i64
+  e = b_exp g.data[a]
+  g_unary g a e e
+
+def g_relu inout g:Graph a:i64 -> i64
+  d = g.data[a]
+  if d > 0.0
+    return g_unary g a d 1.0
+  g_unary g a 0.0 0.0
+
+def g_dot inout g:Graph a:Array[i64] b:Array[i64] -> i64
+  mut acc = g_val g 0.0
+  mut i: i64 = 0
+  n = a.length
+  while i < n
+    p = g_mul g a[i] b[i]
+    acc = g_add g acc p
+    i += 1
+  acc
+
+def g_reset inout g:Graph keep:i64 -> ()
+  g.data.truncate keep
+  g.grad.truncate keep
+  g.num_children.truncate keep
+  g.c0.truncate keep
+  g.c1.truncate keep
+  g.lg0.truncate keep
+  g.lg1.truncate keep
+  mut i: i64 = 0
+  while i < keep
+    g.grad.set i 0.0
+    i += 1
+
+def g_backward inout g:Graph loss:i64 -> ()
+  g.grad.set loss 1.0
+  mut i = loss
+  while i >= 0
+    gr = g.grad[i]
+    if gr != 0.0
+      nc = g.num_children[i]
+      if nc >= 1
+        ci0 = g.c0[i]
+        g.grad.set ci0 (g.grad[ci0] + g.lg0[i] * gr)
+      if nc >= 2
+        ci1 = g.c1[i]
+        g.grad.set ci1 (g.grad[ci1] + g.lg1[i] * gr)
+    i -= 1
+
+def linear inout g:Graph x:Array[i64] w:Array[Array[i64]] -> Array[i64]
+  mut out: Array[i64] = []
+  mut i: i64 = 0
+  n = w.length
+  while i < n
+    out.push (g_dot g w[i] x)
+    i += 1
+  out
+
+def softmax inout g:Graph logits:Array[i64] -> Array[i64]
+  mut max_v = g.data[logits[0]]
+  mut i: i64 = 1
+  n = logits.length
+  while i < n
+    v = g.data[logits[i]]
+    if v > max_v
+      max_v = v
+    i += 1
+  max_node = g_val g max_v
+  mut exps: Array[i64] = []
+  mut total = g_val g 0.0
+  i = 0
+  while i < n
+    diff = g_sub g logits[i] max_node
+    e = g_exp g diff
+    exps.push e
+    total = g_add g total e
+    i += 1
+  mut probs: Array[i64] = []
+  i = 0
+  while i < n
+    probs.push (g_div g exps[i] total)
+    i += 1
+  probs
+
+def rmsnorm inout g:Graph x:Array[i64] -> Array[i64]
+  n = x.length
+  mut ms = g_val g 0.0
+  mut i: i64 = 0
+  while i < n
+    sq = g_mul g x[i] x[i]
+    ms = g_add g ms sq
+    i += 1
+  ms = g_scale g ms (1.0 / (n as f64))
+  eps = g_val g 0.00001
+  ms_eps = g_add g ms eps
+  scale = g_powf g ms_eps -0.5
+  mut out: Array[i64] = []
+  i = 0
+  while i < n
+    out.push (g_mul g x[i] scale)
+    i += 1
+  out
+
+## --- Individual Feature Tests ---
+
+def test_manifest_and_entry -> FeatureResult
+  proj = PROJ_DIR
+  req = ["Build.toml", "Build.lock", "tile.bensh", "src/main.ben", "out/microgpt_ben"]
+  for rel in req
+    if not (fs.path_exists "$proj/$rel")
+      return FeatureResult { status: "fail", message: "missing $rel" }
+  toml = (fs.read_text "$proj/Build.toml") ?? ""
+  if not ((toml.contains "microgpt_ben") and (toml.contains "src/main.ben"))
+    return FeatureResult { status: "fail", message: "Build.toml missing package name or entry" }
+  FeatureResult { status: "pass", message: "Build.toml, Build.lock, tile.bensh, src/main.ben, out/microgpt_ben present" }
+
+def test_src_main_check -> FeatureResult
+  res = run_capture "timeout 5s ${BEN_BIN} lang check ${shell_quote "${PROJ_DIR}/src/main.ben"}"
+  if res.code != 0 or (has_compiler_error res.out)
+    return FeatureResult { status: "fail", message: "ben lang check failed: ${first_error_line res.out}" }
+  FeatureResult { status: "pass", message: "ben lang check src/main.ben passed with 0 errors" }
+
+def test_src_main_emit_cpp_build -> FeatureResult
+  cpp_p = "/tmp/microgpt_feat_src_emit.cpp"
+  bin_p = "/tmp/microgpt_feat_src_bin"
+  _ = fs.remove_file cpp_p
+  _ = fs.remove_file bin_p
+  emit_res = run_capture "timeout 5s ${BEN_BIN} lang emit-cpp ${shell_quote "${PROJ_DIR}/src/main.ben"} ${shell_quote cpp_p}"
+  if emit_res.code != 0 or (has_compiler_error emit_res.out) or (not (fs.path_exists cpp_p))
+    _ = fs.remove_file cpp_p
+    return FeatureResult { status: "fail", message: "emit-cpp failed on src/main.ben: ${first_error_line emit_res.out}" }
+  gxx = run_capture "timeout 10s g++ -std=c++23 -O2 -pthread $cpp_p -o $bin_p"
+  _ = fs.remove_file cpp_p
+  _ = fs.remove_file bin_p
+  if gxx.code != 0
+    return FeatureResult { status: "fail", message: "g++ failed: ${first_error_line gxx.out}" }
+  FeatureResult { status: "pass", message: "emit-cpp + g++ rebuilt src/main.ben natively" }
+
+def test_cli_default_fallback_run ctx:SuiteCtx -> FeatureResult
+  if not ctx.def_run_ok
+    return FeatureResult { status: "fail", message: "default fallback run failed: ${first_line ctx.def_run_out}" }
+  out = ctx.def_run_out
+  if (out.contains "num docs: 32033") and (out.contains "vocab size: 27") and (out.contains "step 200 / 200") and (out.contains "sample 10:")
+    return FeatureResult { status: "pass", message: "fallback /home/ben/src/microgpt-rs/input.txt loaded (32033 docs, 200 steps, 10 samples)" }
+  FeatureResult { status: "fail", message: "missing expected output fields: ${first_line out}" }
+
+def test_cli_local_input_override ctx:SuiteCtx -> FeatureResult
+  if not ctx.loc_run_ok
+    return FeatureResult { status: "fail", message: "local input.txt run failed: ${first_line ctx.loc_run_out}" }
+  if ctx.loc_run_out.contains "num docs: 3"
+    return FeatureResult { status: "pass", message: "local ./input.txt preferred over fallback (num docs: 3)" }
+  FeatureResult { status: "fail", message: "expected num docs: 3, got: ${first_line ctx.loc_run_out}" }
+
+def test_cli_steps_arg -> FeatureResult
+  tmp_d = "/tmp/microgpt_feat_steps"
+  _ = run_capture "rm -rf $tmp_d && mkdir -p $tmp_d"
+  _ = fs.write_text "$tmp_d/input.txt" "anna\nbeth\n"
+  r = run_capture "cd $tmp_d && timeout 5s ${APP_BIN} 10"
+  _ = run_capture "rm -rf $tmp_d"
+  if r.code == 0 and (r.out.contains "step 10 / 10")
+    return FeatureResult { status: "pass", message: "step-count CLI argument overrides default 200 steps" }
+  FeatureResult { status: "fail", message: "step-count CLI arg ignored (src/main.ben hardcodes num_steps=200; rc=${r.code})" }
+
+def test_cli_help_and_version -> FeatureResult
+  tmp_d = "/tmp/microgpt_feat_help"
+  _ = run_capture "rm -rf $tmp_d && mkdir -p $tmp_d"
+  _ = fs.write_text "$tmp_d/input.txt" "anna\n"
+  rh = run_capture "cd $tmp_d && timeout 5s ${APP_BIN} --help"
+  rv = run_capture "cd $tmp_d && timeout 5s ${APP_BIN} --version"
+  _ = run_capture "rm -rf $tmp_d"
+  h_ok = rh.code == 0 and ((rh.out.contains "Usage:") or (rh.out.contains "usage:") or (rh.out.contains "--steps")) and (not (rh.out.contains "step 1 / 200"))
+  v_ok = rv.code == 0 and (rv.out.contains "0.1.0") and (not (rv.out.contains "step 1 / 200"))
+  if h_ok and v_ok
+    return FeatureResult { status: "pass", message: "--help and --version handled cleanly" }
+  FeatureResult { status: "fail", message: "--help/--version flags not parsed; binary executes full training loop regardless of argv" }
+
+def test_core_prng_box_muller -> FeatureResult
+  mut r1 = Rng { state: 42 }
+  mut r2 = Rng { state: 42 }
+  a1 = rng_next r1
+  a2 = rng_next r2
+  if a1 != a2 or a1 != (42 * 48271) % 2147483647
+    return FeatureResult { status: "fail", message: "Park-Miller state transition mismatch: a1=$a1 a2=$a2" }
+  mut sum = 0.0
+  mut max_abs = 0.0
+  mut i: i64 = 0
+  while i < 64
+    z = rng_normal r1 0.0 0.08
+    sum = sum + z
+    az = b_fabs z
+    if az > max_abs
+      max_abs = az
+    i += 1
+  mean = sum / 64.0
+  if (b_fabs mean) > 0.1 or max_abs <= 0.01 or max_abs > 1.0
+    return FeatureResult { status: "fail", message: "Box-Muller N(0,0.08) out of range: mean=$mean max_abs=$max_abs" }
+  FeatureResult { status: "pass", message: "Park-Miller Rng(42) deterministic (next=$a1) & Box-Muller N(0,0.08) mean=$mean" }
+
+def test_core_autograd_scalar_ops -> FeatureResult
+  mut g = graph_new
+  a = g_val g 3.0
+  b = g_val g 2.0
+  ## f(a,b) = relu(scale(a*b + powf(a,2.0), 0.5) - div(b,a)) + log(exp(b))
+  ## d/da: 0.5*(b + 2a) + b/a^2 = 0.5*(2+6) + 2/9 = 4 + 2/9 = 4.222222...
+  ## d/db: 0.5*a - 1/a + 1 = 1.5 - 1/3 + 1 = 2.166666...
+  ab = g_mul g a b
+  a2 = g_powf g a 2.0
+  s1 = g_add g ab a2
+  sc = g_scale g s1 0.5
+  dv = g_div g b a
+  df = g_sub g sc dv
+  rl = g_relu g df
+  eb = g_exp g b
+  leb = g_log g eb
+  out = g_add g rl leb
+  g_backward g out
+  exp_val = 0.5 * (6.0 + 9.0) - (2.0 / 3.0) + 2.0
+  exp_ga = 4.0 + 2.0 / 9.0
+  exp_gb = 2.5 - 1.0 / 3.0
+  err_v = b_fabs (g.data[out] - exp_val)
+  err_a = b_fabs (g.grad[a] - exp_ga)
+  err_b = b_fabs (g.grad[b] - exp_gb)
+  if err_v > 0.0001 or err_a > 0.0001 or err_b > 0.0001
+    return FeatureResult { status: "fail", message: "grad mismatch err_v=$err_v err_a=$err_a err_b=$err_b" }
+  FeatureResult { status: "pass", message: "add/sub/mul/div/scale/powf/relu/exp/log forward & backward exact (err<$err_a)" }
+
+def test_core_autograd_dot_and_reset -> FeatureResult
+  mut g = graph_new
+  x0 = g_val g 2.0
+  x1 = g_val g -3.0
+  w0 = g_val g 4.0
+  w1 = g_val g 5.0
+  d = g_dot g [x0, x1] [w0, w1]
+  g_backward g d
+  if (b_fabs (g.data[d] - (-7.0))) > 0.0001 or (b_fabs (g.grad[x0] - 4.0)) > 0.0001 or (b_fabs (g.grad[w1] - (-3.0))) > 0.0001
+    return FeatureResult { status: "fail", message: "g_dot mismatch val=${g.data[d]}" }
+  g_reset g 4
+  if g.data.length != 4 or g.grad.length != 4 or g.grad[0] != 0.0 or g.grad[3] != 0.0
+    return FeatureResult { status: "fail", message: "g_reset did not truncate/zero gradients cleanly" }
+  FeatureResult { status: "pass", message: "g_dot=-7.0 with exact grads; g_reset truncated arena to 4 and zeroed grads" }
+
+def test_core_nn_linear -> FeatureResult
+  mut g = graph_new
+  x = [g_val g 1.5, g_val g -2.0]
+  w = [[g_val g 2.0, g_val g 3.0], [g_val g -1.0, g_val g 4.0]]
+  y = linear g x w
+  loss = g_add g y[0] y[1]
+  g_backward g loss
+  ## y[0]=1.5*2 + (-2)*3 = -3.0, y[1]=-1.5 + (-8) = -9.5; loss=-12.5
+  ## dloss/dx0 = 2 + (-1) = 1.0, dloss/dx1 = 3 + 4 = 7.0
+  if y.length != 2 or (b_fabs (g.data[y[0]] - (-3.0))) > 0.0001 or (b_fabs (g.data[y[1]] - (-9.5))) > 0.0001
+    return FeatureResult { status: "fail", message: "linear forward mismatch" }
+  if (b_fabs (g.grad[x[0]] - 1.0)) > 0.0001 or (b_fabs (g.grad[x[1]] - 7.0)) > 0.0001
+    return FeatureResult { status: "fail", message: "linear backward grad mismatch" }
+  FeatureResult { status: "pass", message: "linear 2x2 forward=[-3.0,-9.5] and backward dx=[1.0,7.0] exact" }
+
+def test_core_nn_softmax -> FeatureResult
+  mut g = graph_new
+  ## Large logits to test max-subtraction stability
+  l0 = g_val g 100.0
+  l1 = g_val g 101.0
+  l2 = g_val g 99.0
+  probs = softmax g [l0, l1, l2]
+  p0 = g.data[probs[0]]
+  p1 = g.data[probs[1]]
+  p2 = g.data[probs[2]]
+  psum = p0 + p1 + p2
+  if (b_fabs (psum - 1.0)) > 0.0001 or not (p1 > p0 and p0 > p2 and p2 > 0.0)
+    return FeatureResult { status: "fail", message: "softmax unstable or invalid sum=$psum" }
+  nll = g_scale g (g_log g probs[1]) -1.0
+  g_backward g nll
+  ## d(-log p1)/dl1 = p1 - 1, d/dl0 = p0
+  if (b_fabs (g.grad[l1] - (p1 - 1.0))) > 0.0005 or (b_fabs (g.grad[l0] - p0)) > 0.0005
+    return FeatureResult { status: "fail", message: "softmax NLL grad mismatch" }
+  FeatureResult { status: "pass", message: "max-shifted softmax stable (sum=$psum) with exact cross-entropy grads" }
+
+def test_core_nn_rmsnorm -> FeatureResult
+  mut g = graph_new
+  x = [g_val g 3.0, g_val g 4.0]
+  ## ms = (9 + 16)/2 = 12.5; rms = sqrt(12.5 + 1e-5) ~ 3.535535
+  y = rmsnorm g x
+  rms_out = b_sqrt (0.5 * (g.data[y[0]] * g.data[y[0]] + g.data[y[1]] * g.data[y[1]]))
+  loss = g_add g y[0] y[1]
+  g_backward g loss
+  if (b_fabs (rms_out - 1.0)) > 0.0001 or (b_fabs g.grad[x[0]]) < 0.0001
+    return FeatureResult { status: "fail", message: "rmsnorm rms_out=$rms_out grad0=${g.grad[x[0]]}" }
+  FeatureResult { status: "pass", message: "rmsnorm normalized output RMS=$rms_out (~1.0) with non-zero backward grads" }
+
+def test_core_dataset_loader_and_filter -> FeatureResult
+  tmp_d = "/tmp/microgpt_feat_filter"
+  _ = run_capture "rm -rf $tmp_d && mkdir -p $tmp_d"
+  _ = fs.write_text "$tmp_d/input.txt" "\n   \n  alice! \nBOB99\nchar-lie\n\n"
+  r = run_capture "cd $tmp_d && timeout 5s ${APP_BIN}"
+  _ = run_capture "rm -rf $tmp_d"
+  if r.code == 0 and (r.out.contains "num docs: 3") and (r.out.contains "vocab size: 27") and (r.out.contains "step 200 / 200")
+    return FeatureResult { status: "pass", message: "trimmed blank lines, kept 3 docs, filtered non-[a-z] bytes safely" }
+  FeatureResult { status: "fail", message: "dataset filter failed rc=${r.code}: ${first_line r.out}" }
+
+def test_core_dataset_shuffle_determinism -> FeatureResult
+  tmp_d = "/tmp/microgpt_feat_det"
+  _ = run_capture "rm -rf $tmp_d && mkdir -p $tmp_d"
+  _ = fs.write_text "$tmp_d/input.txt" "ada\ngrace\nalan\nlinus\n"
+  r1 = run_capture "cd $tmp_d && timeout 5s ${APP_BIN}"
+  r2 = run_capture "cd $tmp_d && timeout 5s ${APP_BIN}"
+  _ = run_capture "rm -rf $tmp_d"
+  if r1.code == 0 and r2.code == 0 and r1.out == r2.out
+    return FeatureResult { status: "pass", message: "Fisher-Yates shuffle + training + inference 100% deterministic across runs" }
+  FeatureResult { status: "fail", message: "non-deterministic output between identical runs" }
+
+def test_core_model_param_count_4192 ctx:SuiteCtx -> FeatureResult
+  if ctx.loc_run_ok and (ctx.loc_run_out.contains "num params: 4192")
+    return FeatureResult { status: "pass", message: "ModelWeights arena parameter count verified at 4192 (wte+wpe+lm_head+4*attn+2*mlp)" }
+  FeatureResult { status: "fail", message: "expected num params: 4192" }
+
+def test_core_transformer_block_clamping -> FeatureResult
+  tmp_d = "/tmp/microgpt_feat_clamp"
+  _ = run_capture "rm -rf $tmp_d && mkdir -p $tmp_d"
+  _ = fs.write_text "$tmp_d/input.txt" "abcdefghijklmnopqrstuvwxyz\n"
+  r = run_capture "cd $tmp_d && timeout 5s ${APP_BIN}"
+  _ = run_capture "rm -rf $tmp_d"
+  if r.code == 0 and (r.out.contains "num docs: 1") and (r.out.contains "step 200 / 200") and (r.out.contains "sample 10:")
+    return FeatureResult { status: "pass", message: "26-char doc clamped to block_size=16 without KV-cache or wpe overflow" }
+  FeatureResult { status: "fail", message: "long sequence clamping failed rc=${r.code}: ${first_line r.out}" }
+
+def test_core_adam_training_convergence ctx:SuiteCtx -> FeatureResult
+  if not ctx.loc_run_ok
+    return FeatureResult { status: "fail", message: "training run failed" }
+  l1 = extract_step_loss ctx.loc_run_out 1
+  l50 = extract_step_loss ctx.loc_run_out 50
+  l200 = extract_step_loss ctx.loc_run_out 200
+  if l1 > 2.5 and l50 < l1 and l200 > 0.0 and l200 < 0.5
+    return FeatureResult { status: "pass", message: "Adam (lr=0.01 linear decay) converged: step1=$l1 -> step50=$l50 -> step200=$l200" }
+  FeatureResult { status: "fail", message: "unexpected loss trajectory: step1=$l1 step50=$l50 step200=$l200" }
+
+def test_core_temperature_inference_sampling ctx:SuiteCtx -> FeatureResult
+  if not ctx.loc_run_ok
+    return FeatureResult { status: "fail", message: "inference run failed" }
+  out = ctx.loc_run_out
+  if not (out.contains "--- inference (generated names) ---")
+    return FeatureResult { status: "fail", message: "missing inference header" }
+  mut count: i64 = 0
+  mut non_empty: i64 = 0
+  lines = out.split "\n"
+  for ln in lines
+    t = ln.trim
+    if t.starts_with "sample "
+      count += 1
+      parts = t.split ": "
+      if parts.length >= 2
+        nm = parts[1].trim
+        if not nm.is_empty
+          non_empty += 1
+  if count == 10 and non_empty >= 8
+    return FeatureResult { status: "pass", message: "T=0.5 weighted sampling emitted 10 samples ($non_empty non-empty names)" }
+  FeatureResult { status: "fail", message: "expected 10 valid samples, got count=$count non_empty=$non_empty" }
+
+def dispatch_feature f:FeatureTest ctx:SuiteCtx -> FeatureResult
+  if f.name == "manifest_and_entry"
+    return test_manifest_and_entry
+  if f.name == "src_main_check"
+    return test_src_main_check
+  if f.name == "src_main_emit_cpp_build"
+    return test_src_main_emit_cpp_build
+  if f.name == "cli_default_fallback_run"
+    return test_cli_default_fallback_run ctx
+  if f.name == "cli_local_input_override"
+    return test_cli_local_input_override ctx
+  if f.name == "cli_steps_arg"
+    return test_cli_steps_arg
+  if f.name == "cli_help_and_version"
+    return test_cli_help_and_version
+  if f.name == "core_prng_box_muller"
+    return test_core_prng_box_muller
+  if f.name == "core_autograd_scalar_ops"
+    return test_core_autograd_scalar_ops
+  if f.name == "core_autograd_dot_and_reset"
+    return test_core_autograd_dot_and_reset
+  if f.name == "core_nn_linear"
+    return test_core_nn_linear
+  if f.name == "core_nn_softmax"
+    return test_core_nn_softmax
+  if f.name == "core_nn_rmsnorm"
+    return test_core_nn_rmsnorm
+  if f.name == "core_dataset_loader_and_filter"
+    return test_core_dataset_loader_and_filter
+  if f.name == "core_dataset_shuffle_determinism"
+    return test_core_dataset_shuffle_determinism
+  if f.name == "core_model_param_count_4192"
+    return test_core_model_param_count_4192 ctx
+  if f.name == "core_transformer_block_clamping"
+    return test_core_transformer_block_clamping
+  if f.name == "core_adam_training_convergence"
+    return test_core_adam_training_convergence ctx
+  if f.name == "core_temperature_inference_sampling"
+    return test_core_temperature_inference_sampling ctx
+  FeatureResult { status: "fail", message: "unknown feature test: ${f.name}" }
+
+def build_feature_list -> Array[FeatureTest]
+  [
+    FeatureTest { suite: "compile", name: "manifest_and_entry", description: "Build.toml, Build.lock, tile.bensh, src/main.ben, and out/microgpt_ben exist" },
+    FeatureTest { suite: "compile", name: "src_main_check", description: "ben lang check passes on src/main.ben with zero compiler errors" },
+    FeatureTest { suite: "compile", name: "src_main_emit_cpp_build", description: "ben lang emit-cpp + g++ natively rebuilds src/main.ben" },
+    FeatureTest { suite: "cli", name: "cli_default_fallback_run", description: "Fallback /home/ben/src/microgpt-rs/input.txt loads 32033 docs and finishes 200 steps + 10 samples" },
+    FeatureTest { suite: "cli", name: "cli_local_input_override", description: "Local ./input.txt in cwd overrides fallback dataset path" },
+    FeatureTest { suite: "cli", name: "cli_steps_arg", description: "CLI step-count argument overrides hardcoded 200 steps" },
+    FeatureTest { suite: "cli", name: "cli_help_and_version", description: "--help and --version print usage/version and exit without training" },
+    FeatureTest { suite: "core", name: "core_prng_box_muller", description: "Park-Miller Lehmer PRNG and Box-Muller Gaussian initializer" },
+    FeatureTest { suite: "core", name: "core_autograd_scalar_ops", description: "Flat-arena reverse-mode autograd scalar ops forward & backward" },
+    FeatureTest { suite: "core", name: "core_autograd_dot_and_reset", description: "g_dot vector product and g_reset arena truncation/zeroing" },
+    FeatureTest { suite: "core", name: "core_nn_linear", description: "Linear matrix-vector projection forward and Jacobian-transpose backward" },
+    FeatureTest { suite: "core", name: "core_nn_softmax", description: "Max-subtracted numerically stable softmax and cross-entropy gradient" },
+    FeatureTest { suite: "core", name: "core_nn_rmsnorm", description: "RMSNorm scaling (eps=1e-5, powf -0.5) and gradient propagation" },
+    FeatureTest { suite: "core", name: "core_dataset_loader_and_filter", description: "Line trimming, blank-line removal, and lowercase ASCII a..z token filtering" },
+    FeatureTest { suite: "core", name: "core_dataset_shuffle_determinism", description: "Fisher-Yates shuffle and training/inference deterministic reproducibility" },
+    FeatureTest { suite: "core", name: "core_model_param_count_4192", description: "4192-parameter Transformer ModelWeights allocation (n_embd=16, n_head=4, block_size=16)" },
+    FeatureTest { suite: "core", name: "core_transformer_block_clamping", description: "Multi-head attention KV-cache + MLP handles >16-char docs via block_size clamping" },
+    FeatureTest { suite: "core", name: "core_adam_training_convergence", description: "Adam optimizer (lr=0.01 linear decay, beta1=0.85, beta2=0.99) converges loss" },
+    FeatureTest { suite: "core", name: "core_temperature_inference_sampling", description: "Temperature=0.5 weighted sampling generates 10 lowercase name samples" }
+  ]
+
+def suite_status pass_n:i64 fail_n:i64 -> String
+  if fail_n == 0 and pass_n > 0
+    return "pass"
+  if pass_n > 0
+    return "partial"
+  "fail"
+
+def run_features -> i64
+  ## Warm runs of prebuilt binary (reused across multiple checks for <2s speed)
+  tmp_def = "/tmp/microgpt_feat_def"
+  _ = run_capture "rm -rf $tmp_def && mkdir -p $tmp_def"
+  def_res = run_capture "cd $tmp_def && timeout 5s ${APP_BIN}"
+  _ = run_capture "rm -rf $tmp_def"
+
+  tmp_loc = "/tmp/microgpt_feat_loc"
+  _ = run_capture "rm -rf $tmp_loc && mkdir -p $tmp_loc"
+  _ = fs.write_text "$tmp_loc/input.txt" "alice\nbob\ncharlie\n"
+  loc_res = run_capture "cd $tmp_loc && timeout 5s ${APP_BIN}"
+  _ = run_capture "rm -rf $tmp_loc"
+
+  mut ctx = SuiteCtx {
+    passed: 0,
+    failed: 0,
+    skipped: 0,
+    compile_pass: 0,
+    compile_fail: 0,
+    cli_pass: 0,
+    cli_fail: 0,
+    core_pass: 0,
+    core_fail: 0,
+    def_run_ok: def_res.code == 0,
+    def_run_out: def_res.out,
+    loc_run_ok: loc_res.code == 0,
+    loc_run_out: loc_res.out
+  }
+
+  features = build_feature_list
+  print "=== microgpt-ben Per-Feature Verification (${features.length} features) ==="
+  print "[N/A] tui/ui/web: microgpt-ben is a pure CLI/compute GPT implementation (tui=n/a, ui=n/a, web=n/a)"
+
+  pdb = PDB_BIN
+  for f in features
+    res = dispatch_feature f ctx
+    clean = sanitize_msg res.message
+    mut tag = "SKIP"
+    if res.status == "pass"
+      tag = "PASS"
+      ctx.passed += 1
+      if f.suite == "compile"
+        ctx.compile_pass += 1
+      elif f.suite == "cli"
+        ctx.cli_pass += 1
+      elif f.suite == "core"
+        ctx.core_pass += 1
+    elif res.status == "fail"
+      tag = "FAIL"
+      ctx.failed += 1
+      if f.suite == "compile"
+        ctx.compile_fail += 1
+      elif f.suite == "cli"
+        ctx.cli_fail += 1
+      elif f.suite == "core"
+        ctx.core_fail += 1
+    else
+      ctx.skipped += 1
+
+    print "[$tag] ${f.suite}/${f.name}: $clean"
+    _ = process.run_cmd pdb ["add-case", "microgpt-ben", f.suite, f.name, res.status, clean]
+
+  comp_st = suite_status ctx.compile_pass ctx.compile_fail
+  cli_st = suite_status ctx.cli_pass ctx.cli_fail
+  mut notes = "${features.length}-feature pure-BenLang verification: ${ctx.passed} passed, ${ctx.failed} failed, ${ctx.skipped} skipped. Pure-BenLang 4192-param GPT passes ben lang check, emit-cpp + g++ native build, CLI flags (--help/--version/steps), and all autograd/Transformer/Adam/sampling checks."
+  if ctx.failed > 0
+    notes = "${features.length}-feature pure-BenLang verification: ${ctx.passed} passed, ${ctx.failed} failed, ${ctx.skipped} skipped."
+
+  _ = process.run_cmd pdb [
+    "record", "microgpt-ben",
+    "--suite-created", "1",
+    "--compile", comp_st,
+    "--cli", cli_st,
+    "--tui", "n/a",
+    "--ui", "n/a",
+    "--web", "n/a",
+    "--passed", "${ctx.passed}",
+    "--failed", "${ctx.failed}",
+    "--skipped", "${ctx.skipped}",
+    "--notes", notes
+  ]
+
+  print "=== Summary: total=${features.length} passed=${ctx.passed} failed=${ctx.failed} skipped=${ctx.skipped} ==="
+  if ctx.failed > 0
+    return 1
+  0
+
+exit (run_features)

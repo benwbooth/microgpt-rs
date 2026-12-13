@@ -1,0 +1,652 @@
+# ============================================================================
+# microgpt-ben: A complete GPT, from scratch, in BenLang (zero C++ STL).
+# Port of microgpt-rs (4,192-parameter character-level Transformer + Autograd).
+# ============================================================================
+
+import string
+
+# --- Deterministic PRNG (Park-Miller Lehmer + Box-Muller Normal) ------------
+
+struct Rng
+  state: i64
+
+def rng_next inout r:Rng -> i64
+  next = (r.state * 48271) % 2147483647
+  if next <= 0
+    r.state = next + 2147483647
+  else
+    r.state = next
+  r.state
+
+def rng_f64 inout r:Rng -> f64
+  v = rng_next r
+  (v as f64) / 2147483647.0
+
+def rng_normal inout r:Rng mean:f64 std_dev:f64 -> f64
+  u1 = rng_f64 r
+  u2 = rng_f64 r
+  mag = math_sqrt (-2.0 * (math_log u1))
+  z0 = mag * (math_cos (6.283185307179586 * u2))
+  mean + std_dev * z0
+
+# --- Part 1: Flat-Arena Reverse-Mode Autograd Engine ------------------------
+
+struct Graph
+  data: Array[f64]
+  grad: Array[f64]
+  num_children: Array[i64]
+  c0: Array[i64]
+  c1: Array[i64]
+  lg0: Array[f64]
+  lg1: Array[f64]
+
+def graph_new -> Graph
+  mut d: Array[f64] = []
+  mut gr: Array[f64] = []
+  mut nc: Array[i64] = []
+  mut c0: Array[i64] = []
+  mut c1: Array[i64] = []
+  mut lg0: Array[f64] = []
+  mut lg1: Array[f64] = []
+  d.reserve 200000
+  gr.reserve 200000
+  nc.reserve 200000
+  c0.reserve 200000
+  c1.reserve 200000
+  lg0.reserve 200000
+  lg1.reserve 200000
+  Graph data=d grad=gr num_children=nc c0=c0 c1=c1 lg0=lg0 lg1=lg1
+
+def g_val inout g:Graph v:f64 -> i64
+  idx = g.data.length
+  g.data.push v
+  g.grad.push 0.0
+  g.num_children.push 0
+  g.c0.push 0
+  g.c1.push 0
+  g.lg0.push 0.0
+  g.lg1.push 0.0
+  idx
+
+def g_unary inout g:Graph a:i64 v:f64 ga:f64 -> i64
+  idx = g.data.length
+  g.data.push v
+  g.grad.push 0.0
+  g.num_children.push 1
+  g.c0.push a
+  g.c1.push 0
+  g.lg0.push ga
+  g.lg1.push 0.0
+  idx
+
+def g_binary inout g:Graph a:i64 b:i64 v:f64 ga:f64 gb:f64 -> i64
+  idx = g.data.length
+  g.data.push v
+  g.grad.push 0.0
+  g.num_children.push 2
+  g.c0.push a
+  g.c1.push b
+  g.lg0.push ga
+  g.lg1.push gb
+  idx
+
+def g_add inout g:Graph a:i64 b:i64 -> i64
+  d = g.data[a] + g.data[b]
+  g_binary g a b d 1.0 1.0
+
+def g_sub inout g:Graph a:i64 b:i64 -> i64
+  d = g.data[a] - g.data[b]
+  g_binary g a b d 1.0 -1.0
+
+def g_mul inout g:Graph a:i64 b:i64 -> i64
+  ad = g.data[a]
+  bd = g.data[b]
+  g_binary g a b (ad * bd) bd ad
+
+def g_div inout g:Graph a:i64 b:i64 -> i64
+  ad = g.data[a]
+  bd = g.data[b]
+  g_binary g a b (ad / bd) (1.0 / bd) (-ad / (bd * bd))
+
+def g_scale inout g:Graph a:i64 s:f64 -> i64
+  d = g.data[a] * s
+  g_unary g a d s
+
+def g_powf inout g:Graph a:i64 e:f64 -> i64
+  d = g.data[a]
+  g_unary g a (math_pow d e) (e * (math_pow d (e - 1.0)))
+
+def g_log inout g:Graph a:i64 -> i64
+  d = g.data[a]
+  g_unary g a (math_log d) (1.0 / d)
+
+def g_exp inout g:Graph a:i64 -> i64
+  e = math_exp g.data[a]
+  g_unary g a e e
+
+def g_relu inout g:Graph a:i64 -> i64
+  d = g.data[a]
+  if d > 0.0
+    g_unary g a d 1.0
+  else
+    g_unary g a 0.0 0.0
+
+def g_dot inout g:Graph a:Array[i64] b:Array[i64] -> i64
+  mut acc = g_val g 0.0
+  mut i: i64 = 0
+  n = a.length
+  while i < n
+    p = g_mul g a[i] b[i]
+    acc = g_add g acc p
+    i = i + 1
+  acc
+
+def g_reset inout g:Graph keep:i64 -> ()
+  g.data.truncate keep
+  g.grad.truncate keep
+  g.num_children.truncate keep
+  g.c0.truncate keep
+  g.c1.truncate keep
+  g.lg0.truncate keep
+  g.lg1.truncate keep
+  mut i: i64 = 0
+  while i < keep
+    g.grad.set i 0.0
+    i = i + 1
+
+def g_backward inout g:Graph loss:i64 -> ()
+  g.grad.set loss 1.0
+  mut i = loss
+  while i >= 0
+    gr = g.grad[i]
+    if gr != 0.0
+      nc = g.num_children[i]
+      if nc >= 1
+        ci0 = g.c0[i]
+        g.grad.set ci0 (g.grad[ci0] + g.lg0[i] * gr)
+      if nc >= 2
+        ci1 = g.c1[i]
+        g.grad.set ci1 (g.grad[ci1] + g.lg1[i] * gr)
+    i = i - 1
+
+# --- Part 2: Neural Network Building Blocks ---------------------------------
+
+def linear inout g:Graph x:Array[i64] w:Array[Array[i64]] -> Array[i64]
+  mut out: Array[i64] = []
+  mut i: i64 = 0
+  n = w.length
+  while i < n
+    out.push (g_dot g w[i] x)
+    i = i + 1
+  out
+
+def softmax inout g:Graph logits:Array[i64] -> Array[i64]
+  mut max_v = g.data[logits[0]]
+  mut i: i64 = 1
+  n = logits.length
+  while i < n
+    v = g.data[logits[i]]
+    if v > max_v
+      max_v = v
+    i = i + 1
+  max_node = g_val g max_v
+  mut exps: Array[i64] = []
+  mut total = g_val g 0.0
+  i = 0
+  while i < n
+    diff = g_sub g logits[i] max_node
+    e = g_exp g diff
+    exps.push e
+    total = g_add g total e
+    i = i + 1
+  mut probs: Array[i64] = []
+  i = 0
+  while i < n
+    probs.push (g_div g exps[i] total)
+    i = i + 1
+  probs
+
+def rmsnorm inout g:Graph x:Array[i64] -> Array[i64]
+  n = x.length
+  mut ms = g_val g 0.0
+  mut i: i64 = 0
+  while i < n
+    sq = g_mul g x[i] x[i]
+    ms = g_add g ms sq
+    i = i + 1
+  ms = g_scale g ms (1.0 / (n as f64))
+  eps = g_val g 0.00001
+  ms_eps = g_add g ms eps
+  scale = g_powf g ms_eps -0.5
+  mut out: Array[i64] = []
+  i = 0
+  while i < n
+    out.push (g_mul g x[i] scale)
+    i = i + 1
+  out
+
+# --- Part 3: Typed GPT Weights & Forward Pass -------------------------------
+
+struct ModelWeights
+  wte: Array[Array[i64]]
+  wpe: Array[Array[i64]]
+  lm_head: Array[Array[i64]]
+  attn_wq: Array[Array[i64]]
+  attn_wk: Array[Array[i64]]
+  attn_wv: Array[Array[i64]]
+  attn_wo: Array[Array[i64]]
+  mlp_fc1: Array[Array[i64]]
+  mlp_fc2: Array[Array[i64]]
+
+def make_matrix inout g:Graph inout r:Rng nout:i64 nin:i64 -> Array[Array[i64]]
+  mut rows: Array[Array[i64]] = []
+  mut i: i64 = 0
+  while i < nout
+    mut row: Array[i64] = []
+    mut j: i64 = 0
+    while j < nin
+      row.push (g_val g (rng_normal r 0.0 0.08))
+      j = j + 1
+    rows.push row
+    i = i + 1
+  rows
+
+def gpt_step inout g:Graph token_id:i64 pos_id:i64 inout keys:Array[Array[i64]] inout vals:Array[Array[i64]] w:ModelWeights n_head:i64 head_dim:i64 -> Array[i64]
+  n_embd = n_head * head_dim
+  tok_emb = w.wte[token_id]
+  pos_emb = w.wpe[pos_id]
+  mut x: Array[i64] = []
+  mut i: i64 = 0
+  while i < n_embd
+    x.push (g_add g tok_emb[i] pos_emb[i])
+    i = i + 1
+  x = rmsnorm g x
+
+  # Self-Attention Block
+  x_res1 = x
+  x = rmsnorm g x
+  q = linear g x w.attn_wq
+  k = linear g x w.attn_wk
+  v = linear g x w.attn_wv
+  keys.push k
+  vals.push v
+
+  inv_scale = 1.0 / (math_sqrt (head_dim as f64))
+  num_tokens = keys.length
+  mut x_attn: Array[i64] = []
+  mut h: i64 = 0
+  while h < n_head
+    hs = h * head_dim
+    mut attn_logits: Array[i64] = []
+    mut t: i64 = 0
+    while t < num_tokens
+      mut dot_acc = g_val g 0.0
+      mut d: i64 = 0
+      while d < head_dim
+        p = g_mul g q[hs + d] keys[t][hs + d]
+        dot_acc = g_add g dot_acc p
+        d = d + 1
+      attn_logits.push (g_scale g dot_acc inv_scale)
+      t = t + 1
+    attn_weights = softmax g attn_logits
+    mut j: i64 = 0
+    while j < head_dim
+      mut acc = g_val g 0.0
+      t = 0
+      while t < num_tokens
+        wt = g_mul g attn_weights[t] vals[t][hs + j]
+        acc = g_add g acc wt
+        t = t + 1
+      x_attn.push acc
+      j = j + 1
+    h = h + 1
+
+  x = linear g x_attn w.attn_wo
+  mut x_after_attn: Array[i64] = []
+  i = 0
+  while i < n_embd
+    x_after_attn.push (g_add g x[i] x_res1[i])
+    i = i + 1
+
+  # Feed-Forward MLP Block
+  x_res2 = x_after_attn
+  x = rmsnorm g x_after_attn
+  x = linear g x w.mlp_fc1
+  mut x_relu: Array[i64] = []
+  n_fc1 = x.length
+  i = 0
+  while i < n_fc1
+    x_relu.push (g_relu g x[i])
+    i = i + 1
+  x = linear g x_relu w.mlp_fc2
+  mut x_out: Array[i64] = []
+  i = 0
+  while i < n_embd
+    x_out.push (g_add g x[i] x_res2[i])
+    i = i + 1
+
+  linear g x_out w.lm_head
+
+# --- Part 4: Weighted Sampling & Main Training/Inference Loop ---------------
+
+def sample_weighted inout r:Rng probs:Array[f64] -> i64
+  u = rng_f64 r
+  mut acc = 0.0
+  mut i: i64 = 0
+  n = probs.length
+  while i < n
+    acc = acc + probs[i]
+    if u <= acc
+      return i
+    i = i + 1
+  n - 1
+
+struct CliConfig
+  show_help: bool
+  show_version: bool
+  num_steps: i64
+  num_samples: i64
+  seed: i64
+  input_path: String
+
+def parse_pos_i64 s:String -> i64 ! String
+  t = s.trim
+  if t.is_empty
+    fail "expected positive integer, got empty string"
+  mut i: i64 = 0
+  mut v: i64 = 0
+  n = t.length
+  while i < n
+    b = str_byte_at t i
+    if b < 48 or b > 57
+      fail "expected positive integer, got '$s'"
+    v = v * 10 + (b - 48)
+    i = i + 1
+  if v <= 0
+    fail "value must be > 0, got '$s'"
+  v
+
+def print_usage -> ()
+  print "microgpt_ben 0.1.0 - Pure-BenLang character-level GPT (4,192 params)"
+  print ""
+  print "Usage: microgpt_ben [OPTIONS] [STEPS]"
+  print ""
+  print "Arguments:"
+  print "  [STEPS]            Number of training steps (default: 200)"
+  print ""
+  print "Options:"
+  print "  --steps <N>        Number of training steps (default: 200)"
+  print "  --input <PATH>     Dataset file path (default: ./input.txt or fallback)"
+  print "  --samples <N>      Number of names to sample after training (default: 10)"
+  print "  --seed <N>         Deterministic PRNG seed (default: 42)"
+  print "  -h, --help         Show this help message and exit"
+  print "  -V, --version      Show version information and exit"
+
+def parse_cli_args args:Array[String] -> CliConfig ! String
+  mut cfg = CliConfig {
+    show_help: false,
+    show_version: false,
+    num_steps: 200,
+    num_samples: 10,
+    seed: 42,
+    input_path: ""
+  }
+  mut seen_steps = false
+  mut i: i64 = 1
+  n = args.length
+  while i < n
+    a = args[i]
+    if a == "-h" or a == "--help"
+      cfg.show_help = true
+      return cfg
+    elif a == "-V" or a == "--version"
+      cfg.show_version = true
+      return cfg
+    elif a == "--steps"
+      if i + 1 >= n
+        fail "missing value for --steps"
+      cfg.num_steps = (parse_pos_i64 args[i + 1])?
+      seen_steps = true
+      i = i + 2
+    elif a.starts_with "--steps="
+      val = a[8:]
+      cfg.num_steps = (parse_pos_i64 val)?
+      seen_steps = true
+      i = i + 1
+    elif a == "--input"
+      if i + 1 >= n
+        fail "missing value for --input"
+      cfg.input_path = args[i + 1]
+      i = i + 2
+    elif a.starts_with "--input="
+      cfg.input_path = a[8:]
+      i = i + 1
+    elif a == "--samples"
+      if i + 1 >= n
+        fail "missing value for --samples"
+      cfg.num_samples = (parse_pos_i64 args[i + 1])?
+      i = i + 2
+    elif a.starts_with "--samples="
+      val = a[10:]
+      cfg.num_samples = (parse_pos_i64 val)?
+      i = i + 1
+    elif a == "--seed"
+      if i + 1 >= n
+        fail "missing value for --seed"
+      cfg.seed = (parse_pos_i64 args[i + 1])?
+      i = i + 2
+    elif a.starts_with "--seed="
+      val = a[7:]
+      cfg.seed = (parse_pos_i64 val)?
+      i = i + 1
+    elif a.starts_with "-"
+      fail "unknown option: $a (try --help)"
+    elif not seen_steps
+      cfg.num_steps = (parse_pos_i64 a)?
+      seen_steps = true
+      i = i + 1
+    else
+      fail "unexpected positional argument: $a (try --help)"
+  cfg
+
+def run_microgpt -> () ! String
+  args = cli_args
+  cfg = (parse_cli_args args)?
+  if cfg.show_help
+    print_usage
+    return ()
+  if cfg.show_version
+    print "microgpt_ben 0.1.0"
+    return ()
+
+  mut rng = Rng { state: cfg.seed }
+
+  # Load dataset from --input, local ./input.txt, or fallback microgpt-rs/input.txt
+  mut raw_text = ""
+  if not cfg.input_path.is_empty
+    if fs_exists cfg.input_path
+      raw_text = fs_read cfg.input_path?
+    else
+      fail "input file not found: ${cfg.input_path}"
+  elif fs_exists "input.txt"
+    raw_text = fs_read "input.txt"?
+  elif fs_exists "/home/ben/src/microgpt-ben/input.txt"
+    raw_text = fs_read "/home/ben/src/microgpt-ben/input.txt"?
+  elif fs_exists "/home/ben/src/microgpt-rs/input.txt"
+    raw_text = fs_read "/home/ben/src/microgpt-rs/input.txt"?
+  else
+    fail "input.txt not found"
+
+  raw_lines = str_lines raw_text
+  mut docs: Array[String] = []
+  mut li: i64 = 0
+  n_lines = raw_lines.length
+  while li < n_lines
+    t = raw_lines[li].trim
+    if not t.is_empty
+      docs.push t
+    li = li + 1
+
+  n_docs = docs.length
+  if n_docs == 0
+    fail "dataset contains no non-empty documents"
+
+  # Fisher-Yates shuffle
+  mut si = n_docs - 1
+  while si > 0
+    j = (rng_next rng) % (si + 1)
+    tmp = docs[si]
+    docs.set si docs[j]
+    docs.set j tmp
+    si = si - 1
+
+  print "num docs: ${n_docs}"
+
+  # ASCII lowercase vocab: 'a'..'z' (0..25), BOS = 26, vocab_size = 27
+  bos: i64 = 26
+  vocab_size: i64 = 27
+  print "vocab size: ${vocab_size}"
+
+  n_embd: i64 = 16
+  n_head: i64 = 4
+  head_dim: i64 = 4
+  block_size: i64 = 16
+
+  mut g = graph_new
+  wte = make_matrix g rng vocab_size n_embd
+  wpe = make_matrix g rng block_size n_embd
+  lm_head = make_matrix g rng vocab_size n_embd
+  attn_wq = make_matrix g rng n_embd n_embd
+  attn_wk = make_matrix g rng n_embd n_embd
+  attn_wv = make_matrix g rng n_embd n_embd
+  attn_wo = make_matrix g rng n_embd n_embd
+  mlp_fc1 = make_matrix g rng (4 * n_embd) n_embd
+  mlp_fc2 = make_matrix g rng n_embd (4 * n_embd)
+  weights = ModelWeights {
+    wte: wte,
+    wpe: wpe,
+    lm_head: lm_head,
+    attn_wq: attn_wq,
+    attn_wk: attn_wk,
+    attn_wv: attn_wv,
+    attn_wo: attn_wo,
+    mlp_fc1: mlp_fc1,
+    mlp_fc2: mlp_fc2
+  }
+
+  num_params = g.data.length
+  print "num params: ${num_params}"
+
+  # Adam optimizer buffers
+  learning_rate = 0.01
+  beta1 = 0.85
+  beta2 = 0.99
+  eps_adam = 0.00000001
+  mut m_buf: Array[f64] = []
+  mut v_buf: Array[f64] = []
+  mut pi: i64 = 0
+  while pi < num_params
+    m_buf.push 0.0
+    v_buf.push 0.0
+    pi = pi + 1
+
+  # Training loop (default 200 steps; configurable via CLI positional arg or --steps)
+  num_steps = cfg.num_steps
+  mut step: i64 = 0
+  while step < num_steps
+    g_reset g num_params
+    doc = docs[step % n_docs]
+    mut tokens: Array[i64] = []
+    tokens.push bos
+    mut ci: i64 = 0
+    dlen = doc.length
+    while ci < dlen
+      b = str_byte_at doc ci
+      if b >= 97 and b <= 122
+        tokens.push (b - 97)
+      ci = ci + 1
+    tokens.push bos
+
+    mut n_pos = tokens.length - 1
+    if n_pos > block_size
+      n_pos = block_size
+
+    mut keys: Array[Array[i64]] = []
+    mut vals: Array[Array[i64]] = []
+    mut sum_loss = g_val g 0.0
+    mut pos_id: i64 = 0
+    while pos_id < n_pos
+      tok = tokens[pos_id]
+      target = tokens[pos_id + 1]
+      logits = gpt_step g tok pos_id keys vals weights n_head head_dim
+      probs = softmax g logits
+      log_p = g_log g probs[target]
+      neg_log_p = g_scale g log_p -1.0
+      sum_loss = g_add g sum_loss neg_log_p
+      pos_id = pos_id + 1
+
+    loss = g_scale g sum_loss (1.0 / (n_pos as f64))
+    g_backward g loss
+
+    # Adam update
+    lr_t = learning_rate * (1.0 - (step as f64) / (num_steps as f64))
+    b1_corr = 1.0 - (math_pow beta1 ((step + 1) as f64))
+    b2_corr = 1.0 - (math_pow beta2 ((step + 1) as f64))
+    mut p: i64 = 0
+    while p < num_params
+      gr = g.grad[p]
+      m_new = beta1 * m_buf[p] + (1.0 - beta1) * gr
+      v_new = beta2 * v_buf[p] + (1.0 - beta2) * gr * gr
+      m_buf.set p m_new
+      v_buf.set p v_new
+      m_hat = m_new / b1_corr
+      v_hat = v_new / b2_corr
+      upd = g.data[p] - lr_t * m_hat / ((math_sqrt v_hat) + eps_adam)
+      g.data.set p upd
+      p = p + 1
+
+    if step == 0 or (step + 1) % 50 == 0 or (step + 1) == num_steps
+      step_num = step + 1
+      loss_val = g.data[loss]
+      print "step ${step_num} / ${num_steps} | loss ${loss_val}"
+    step = step + 1
+
+  # Inference: generate hallucinated names
+  temperature = 0.5
+  print "--- inference (generated names) ---"
+  mut s_idx: i64 = 0
+  while s_idx < cfg.num_samples
+    g_reset g num_params
+    mut keys: Array[Array[i64]] = []
+    mut vals: Array[Array[i64]] = []
+    mut tok = bos
+    mut name = ""
+    mut pos: i64 = 0
+    while pos < block_size
+      logits = gpt_step g tok pos keys vals weights n_head head_dim
+      mut scaled: Array[i64] = []
+      mut k: i64 = 0
+      while k < vocab_size
+        scaled.push (g_scale g logits[k] (1.0 / temperature))
+        k = k + 1
+      probs = softmax g scaled
+      mut pvals: Array[f64] = []
+      k = 0
+      while k < vocab_size
+        pvals.push g.data[probs[k]]
+        k = k + 1
+      tok = sample_weighted rng pvals
+      if tok == bos
+        break
+      name = name + (str_from_byte (97 + tok))
+      pos = pos + 1
+    sn = s_idx + 1
+    print "sample ${sn}: ${name}"
+    s_idx = s_idx + 1
+  ()
+
+res = run_microgpt
+if res.is_err
+  print "error: ${res.error}"
+  exit 1
+exit 0

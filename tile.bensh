@@ -1,0 +1,19 @@
+# benOS tile manifest for microgpt-ben (BenLang port of microgpt-rs)
+def build {out src} -> None
+  import os
+  from pathlib import Path
+  import shutil
+  os.chdir $src
+  \benc pkg build --release
+  out_bin = $out / bin
+  out_bin.mkdir parents=True exist_ok=True
+  dst = $out_bin / microgpt_ben
+  _ = shutil.copy2 (Path out / microgpt_ben) $dst
+  dst.chmod 0o755
+
+def tile {pkgs} =
+  name = microgpt_ben
+  description = "MicroGPT: Complete character-level GPT from scratch in BenLang"
+  kind = ben
+  inputs = [$pkgs.seed_toolchain $pkgs.seed_utils]
+  inherit build

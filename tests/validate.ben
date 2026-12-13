@@ -1,0 +1,175 @@
+## Pure-BenLang Validation Suite for `microgpt-ben` (/home/ben/src/microgpt-ben)
+## Zero Python! Compiles natively via `ben lang emit-cpp` + `g++ -std=c++23`.
+import fs
+import process
+import string
+
+struct CmdRes
+  code: i64
+  out: String
+
+struct ValState
+  passed: i64
+  failed: i64
+  skipped: i64
+
+def PROJ_DIR -> String = "/home/ben/src/microgpt-ben"
+def BEN_BIN -> String = "/home/ben/.local/bin/ben"
+def APP_BIN -> String = "/home/ben/src/microgpt-ben/out/microgpt_ben"
+def TMP_LOG -> String = "/tmp/microgpt_ben_val_cmd.log"
+
+def shell_quote s:String -> String
+  rep = s.replace "'" "'\"'\"'"
+  "'$rep'"
+
+def run_capture cmd:String -> CmdRes
+  log_p = TMP_LOG
+  _ = fs.remove_file log_p
+  sh = "($cmd) > '$log_p' 2>&1"
+  r = process.run_sh sh
+  mut code: i64 = 0
+  if r.is_err
+    e = r.error
+    code = e.exit_code
+    if code == 0
+      code = 1
+  out = (fs.read_text log_p) ?? ""
+  _ = fs.remove_file log_p
+  CmdRes { code: code, out: out }
+
+def has_compiler_error s:String -> bool
+  (s.contains "error[") or (s.contains ": error:") or (s.contains ": fatal error:")
+
+def first_line s:String -> String
+  lines = s.trim.split "\n"
+  for ln in lines
+    t = ln.trim
+    if not t.is_empty
+      if t.length > 140
+        return t[0:140]
+      return t
+  ""
+
+def report inout st:ValState name:String ok:bool msg:String -> ()
+  if ok
+    st.passed += 1
+    print "[PASS] $name: $msg"
+  else
+    st.failed += 1
+    print "[FAIL] $name: $msg"
+
+def parse_f64_simple s:String -> f64
+  t = s.trim
+  if t.is_empty
+    return 0.0
+  mut i: i64 = 0
+  mut neg = false
+  if (str_byte_at t 0) == 45
+    neg = true
+    i = 1
+  mut int_part = 0.0
+  mut frac_part = 0.0
+  mut frac_div = 1.0
+  mut seen_dot = false
+  n = t.length
+  while i < n
+    b = str_byte_at t i
+    if b == 46
+      seen_dot = true
+    elif b >= 48 and b <= 57
+      d = (b - 48) as f64
+      if seen_dot
+        frac_div = frac_div * 10.0
+        frac_part = frac_part + d / frac_div
+      else
+        int_part = int_part * 10.0 + d
+    else
+      break
+    i += 1
+  mut v = int_part + frac_part
+  if neg
+    v = -v
+  v
+
+def extract_step_loss out:String step_num:i64 -> f64
+  prefix = "step $step_num / "
+  lines = out.split "\n"
+  for ln in lines
+    t = ln.trim
+    if t.contains prefix
+      parts = t.split "loss "
+      if parts.length >= 2
+        return parse_f64_simple parts[1]
+  -1.0
+
+def run_validate -> i64
+  mut st = ValState { passed: 0, failed: 0, skipped: 0 }
+  proj = PROJ_DIR
+  ben_bin = BEN_BIN
+  app_bin = APP_BIN
+
+  print "=== microgpt-ben Validation Suite ==="
+
+  ## 1. Manifest & prebuilt binary
+  has_files = (fs.path_exists "$proj/Build.toml") and (fs.path_exists "$proj/Build.lock") and (fs.path_exists "$proj/tile.bensh") and (fs.path_exists "$proj/src/main.ben") and (fs.path_exists app_bin)
+  mut msg1 = "missing project files"
+  if has_files
+    msg1 = "Build.toml, Build.lock, tile.bensh, src/main.ben, out/microgpt_ben present"
+  report st "manifest_and_prebuilt" has_files msg1
+
+  ## 2. ben lang check src/main.ben
+  chk = run_capture "timeout 5s $ben_bin lang check ${shell_quote "$proj/src/main.ben"}"
+  chk_ok = chk.code == 0 and (not (has_compiler_error chk.out))
+  mut msg2 = "compiler error: ${first_line chk.out}"
+  if chk_ok
+    msg2 = "ben lang check passed"
+  report st "src_main_check" chk_ok msg2
+
+  ## 3. Fallback default run (/home/ben/src/microgpt-rs/input.txt)
+  tmp_def = "/tmp/microgpt_val_def"
+  _ = run_capture "rm -rf $tmp_def && mkdir -p $tmp_def"
+  def_run = run_capture "cd $tmp_def && timeout 5s $app_bin"
+  _ = run_capture "rm -rf $tmp_def"
+  def_ok = def_run.code == 0 and (def_run.out.contains "num docs: 32033") and (def_run.out.contains "vocab size: 27") and (def_run.out.contains "num params: 4192") and (def_run.out.contains "step 200 / 200") and (def_run.out.contains "sample 10:")
+  mut msg3 = "rc=${def_run.code} out=${first_line def_run.out}"
+  if def_ok
+    msg3 = "32033 docs, 4192 params, 200 steps + 10 samples OK"
+  report st "default_fallback_run" def_ok msg3
+
+  ## 4. Custom local input.txt training convergence
+  tmp_loc = "/tmp/microgpt_val_loc"
+  _ = run_capture "rm -rf $tmp_loc && mkdir -p $tmp_loc"
+  _ = fs.write_text "$tmp_loc/input.txt" "alice\nbob\ncharlie\n"
+  loc_run = run_capture "cd $tmp_loc && timeout 5s $app_bin"
+  _ = run_capture "rm -rf $tmp_loc"
+  l1 = extract_step_loss loc_run.out 1
+  l200 = extract_step_loss loc_run.out 200
+  conv_ok = loc_run.code == 0 and (loc_run.out.contains "num docs: 3") and l1 > 2.5 and l200 > 0.0 and l200 < 0.5
+  report st "training_convergence" conv_ok "loss dropped from $l1 (step 1) to $l200 (step 200)"
+
+  ## 5. Inference samples emitted cleanly
+  inf_ok = (loc_run.out.contains "--- inference (generated names) ---") and (loc_run.out.contains "sample 1:") and (loc_run.out.contains "sample 10:")
+  mut msg5 = "missing inference output"
+  if inf_ok
+    msg5 = "generated 10 name samples after training"
+  report st "inference_generation" inf_ok msg5
+
+  ## 6. Deterministic floating-point / Newton-Raphson sqrt sanity check
+  mut x = 16.0
+  mut g = 4.0
+  mut k: i64 = 0
+  while k < 6
+    g = 0.5 * (g + x / g)
+    k += 1
+  mut diff = g - 4.0
+  if diff < 0.0
+    diff = -diff
+  math_ok = diff < 0.000001
+  report st "f64_arithmetic_sanity" math_ok "newton_sqrt(16)=$g"
+
+  print "=== Validation Summary: passed=${st.passed} failed=${st.failed} skipped=${st.skipped} ==="
+  if st.failed > 0
+    return 1
+  0
+
+exit (run_validate)
